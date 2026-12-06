@@ -1,5 +1,5 @@
 export type AspectRatio = "9:16" | "16:9";
-export type VisualMode = "ai_images" | "stock_video";
+export type VisualMode = "real_ai_video" | "ai_images" | "stock_video";
 export type ConnectionStatus = "idle" | "checking" | "connected" | "disconnected";
 export type JobStatus = "queued" | "processing" | "completed" | "failed";
 
@@ -55,10 +55,11 @@ export interface YouTubeClipJobResult {
 
 export interface PromptVideoRequest {
   prompt: string;
-  duration_minutes: number;
+  duration_seconds: number;
   aspect_ratio: AspectRatio;
   voice: string;
   visual_mode: VisualMode;
+  include_voiceover: boolean;
 }
 
 export interface PromptVideoScene {
@@ -76,6 +77,8 @@ export interface PromptVideoJobResult {
   aspect_ratio: AspectRatio;
   voice: string;
   visual_mode: VisualMode;
+  model_used?: string;
+  include_voiceover?: boolean;
   duration: number;
   scene_count: number;
   filename: string;

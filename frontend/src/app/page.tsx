@@ -170,8 +170,8 @@ export default function StudioHomePage() {
             <Sparkles className="h-3.5 w-3.5 text-violet-400" />
             <span>
               {activeMode === "youtube_clipper"
-                ? "Auto-detects top viral moments with Gemini 2.5 Flash & burns bold captions"
-                : "Generates 0.5–10 min narrated videos with AI art or stock clips & subtitles"}
+                ? "Auto-detects top viral moments with Gemini & burns bold captions"
+                : "Generates sequential AI video clips on T4 GPU with optional voiceover & captions"}
             </span>
           </div>
         </div>

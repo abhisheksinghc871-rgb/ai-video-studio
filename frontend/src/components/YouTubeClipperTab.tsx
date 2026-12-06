@@ -17,6 +17,7 @@ import {
   Youtube,
 } from "lucide-react";
 import {
+  buildDownloadUrl,
   buildOutputUrl,
   downloadVideoFile,
   extractYouTubeVideoId,
@@ -175,15 +176,15 @@ export function YouTubeClipperTab({
     }
   }
 
-  async function handleDownload(clipUrl: string, filename: string, index: number) {
+  function handleDownload(clipUrl: string, filename: string, index: number) {
     setDownloadingIdx(index);
-    const fullUrl = buildOutputUrl(backendUrl, clipUrl);
+    const directUrl = buildDownloadUrl(backendUrl, clipUrl);
     try {
-      await downloadVideoFile(fullUrl, filename);
+      downloadVideoFile(directUrl, filename);
     } catch {
-      window.open(fullUrl, "_blank", "noopener,noreferrer");
+      window.open(directUrl, "_blank", "noopener,noreferrer");
     } finally {
-      setDownloadingIdx(null);
+      setTimeout(() => setDownloadingIdx(null), 600);
     }
   }
 

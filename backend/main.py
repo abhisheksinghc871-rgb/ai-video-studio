@@ -13,16 +13,19 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 try:
     from .services.media_utils import OUTPUTS_DIR, TEMP_DIR, AspectRatio, check_media_binaries
-    from .services.prompt_video import RECOMMENDED_VOICES, VisualMode, generate_prompt_video
+    from .services.prompt_video import RECOMMENDED_VOICES, generate_prompt_video
+    from .services.real_video_gen import generate_real_ai_video
     from .services.youtube_clipper import fetch_youtube_info, generate_viral_clips
 except ImportError:
     from services.media_utils import OUTPUTS_DIR, TEMP_DIR, AspectRatio, check_media_binaries
-    from services.prompt_video import RECOMMENDED_VOICES, VisualMode, generate_prompt_video
+    from services.prompt_video import RECOMMENDED_VOICES, generate_prompt_video
+    from services.real_video_gen import generate_real_ai_video
     from services.youtube_clipper import fetch_youtube_info, generate_viral_clips
 
 logging.basicConfig(
@@ -155,10 +158,15 @@ class YouTubeClipRequest(BaseModel):
 
 class PromptVideoRequest(BaseModel):
     prompt: str = Field(..., min_length=3, max_length=4000, description="Topic or creative prompt for the video.")
-    duration_minutes: float = Field(default=1.0, ge=0.5, le=10.0, description="Target video length in minutes (0.5 to 10).")
+    duration_seconds: int = Field(default=20, ge=5, le=600, description="Target video length in seconds (10, 20, 30, 45, 60).")
+    duration_minutes: float | None = Field(default=None, ge=0.5, le=10.0, description="Optional legacy duration in minutes.")
     aspect_ratio: AspectRatio = Field(default="9:16", description="Output aspect ratio: 9:16 or 16:9.")
     voice: str = Field(default="en-US-ChristopherNeural", min_length=3, description="Edge-TTS voice ID.")
-    visual_mode: VisualMode = Field(default="ai_images", description="Visual source: ai_images or stock_video.")
+    visual_mode: Literal["real_ai_video", "ai_images", "stock_video"] = Field(
+        default="real_ai_video",
+        description="Visual mode: real_ai_video (T4 GPU), ai_images, or stock_video.",
+    )
+    include_voiceover: bool = Field(default=False, description="Whether to generate Edge-TTS voiceover & burned subtitles.")
 
 
 class JobResponse(BaseModel):
@@ -238,16 +246,36 @@ async def _run_prompt_video_job(job_id: str, req: PromptVideoRequest, api_key: s
         _update_job(job_id, status="processing", progress=pct, message=msg)
 
     try:
-        result = await generate_prompt_video(
-            prompt=req.prompt,
-            api_key=api_key,
-            duration_minutes=req.duration_minutes,
-            aspect_ratio=req.aspect_ratio,
-            voice=req.voice,
-            visual_mode=req.visual_mode,
-            job_id=job_id,
-            progress_callback=on_progress,
-        )
+        if req.visual_mode == "real_ai_video":
+            duration_sec = req.duration_seconds
+            if req.duration_minutes is not None and req.duration_seconds == 20:
+                duration_sec = int(round(req.duration_minutes * 60))
+            result = await generate_real_ai_video(
+                prompt=req.prompt,
+                api_key=api_key,
+                duration_seconds=duration_sec,
+                aspect_ratio=req.aspect_ratio,
+                include_voiceover=req.include_voiceover,
+                voice=req.voice,
+                job_id=job_id,
+                progress_callback=on_progress,
+            )
+        else:
+            duration_mins = (
+                req.duration_minutes
+                if req.duration_minutes is not None
+                else max(0.5, min(10.0, req.duration_seconds / 60.0))
+            )
+            result = await generate_prompt_video(
+                prompt=req.prompt,
+                api_key=api_key,
+                duration_minutes=duration_mins,
+                aspect_ratio=req.aspect_ratio,
+                voice=req.voice,
+                visual_mode=req.visual_mode,
+                job_id=job_id,
+                progress_callback=on_progress,
+            )
         _update_job(
             job_id,
             status="completed",
@@ -344,3 +372,26 @@ async def get_job_status(job_id: str) -> dict[str, Any]:
     if not job:
         raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found.")
     return job
+
+
+@app.get("/api/download/{file_path:path}")
+async def download_output_file(file_path: str) -> FileResponse:
+    """Directly download a generated MP4 with Content-Disposition attachment header."""
+    cleaned = file_path.strip().lstrip("/")
+    if cleaned.startswith("outputs/"):
+        cleaned = cleaned[len("outputs/") :]
+
+    outputs_root = OUTPUTS_DIR.resolve()
+    target_path = (outputs_root / cleaned).resolve()
+
+    if not target_path.is_relative_to(outputs_root):
+        raise HTTPException(status_code=403, detail="Access denied.")
+    if not target_path.is_file():
+        raise HTTPException(status_code=404, detail="Requested video file not found.")
+
+    return FileResponse(
+        path=str(target_path),
+        media_type="video/mp4",
+        filename=target_path.name,
+        headers={"Content-Disposition": f'attachment; filename="{target_path.name}"'},
+    )

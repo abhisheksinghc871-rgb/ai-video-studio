@@ -18,6 +18,17 @@ export function buildOutputUrl(backendUrl: string, relativePath: string): string
   return `${base}${path}`;
 }
 
+export function buildDownloadUrl(backendUrl: string, relativePath: string): string {
+  const base = normalizeBackendUrl(backendUrl);
+  const trimmed = relativePath.trim().replace(/^\/+/, "");
+  const cleanPath = trimmed.startsWith("outputs/") ? trimmed.slice("outputs/".length) : trimmed;
+  const encoded = cleanPath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${base}/api/download/${encoded}`;
+}
+
 export function extractYouTubeVideoId(url: string): string | null {
   const trimmed = url.trim();
   if (!trimmed) return null;
@@ -283,18 +294,12 @@ export async function pollJobUntilDone<TResult>(
   }
 }
 
-export async function downloadVideoFile(fileUrl: string, filename: string): Promise<void> {
-  const res = await fetch(fileUrl);
-  if (!res.ok) {
-    throw new Error(`Download failed (${res.status})`);
-  }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
+export function downloadVideoFile(downloadUrl: string, filename: string): void {
   const anchor = document.createElement("a");
-  anchor.href = objectUrl;
+  anchor.href = downloadUrl;
   anchor.download = filename || "video.mp4";
+  anchor.rel = "noopener noreferrer";
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
 }
