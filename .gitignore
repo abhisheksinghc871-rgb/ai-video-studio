@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Backend runtime directories
+backend/outputs/
+backend/temp/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# Environment & OS
+.env
+.env*.local
+.DS_Store
+Thumbs.db
