@@ -6,11 +6,13 @@ import html
 import logging
 import re
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 import yt_dlp
+from faster_whisper import WhisperModel
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -32,6 +34,25 @@ from .media_utils import (
 logger = logging.getLogger(__name__)
 
 PREFERRED_SUB_LANGS = ["en", "en-US", "en-GB", "en-IN", "en-orig", "hi", "hi-IN", "hi-Latn"]
+YOUTUBE_EXTRACTOR_ARGS: dict[str, dict[str, list[str]]] = {
+    "youtube": {"player_client": ["android", "web"]}
+}
+
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL: WhisperModel | None = None
+
+
+def _get_whisper_model() -> WhisperModel:
+    """Lazy-load and cache faster-whisper base model with int8 quantization."""
+    global _WHISPER_MODEL
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None:
+            try:
+                _WHISPER_MODEL = WhisperModel("base", device="auto", compute_type="int8")
+            except Exception as exc:
+                logger.warning("WhisperModel(device='auto') failed (%s); falling back to CPU int8.", exc)
+                _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
+        return _WHISPER_MODEL
 
 
 class ViralClipIdea(BaseModel):
@@ -191,6 +212,88 @@ def _pick_best_subtitle_file(sub_dir: Path) -> Path | None:
     return candidates[0]
 
 
+def _select_native_subtitle_langs(info: dict[str, Any]) -> list[str]:
+    """Select native (non-auto-translated) subtitle language codes to avoid YouTube HTTP 429."""
+    manual_subs = info.get("subtitles") or {}
+    auto_subs = info.get("automatic_captions") or {}
+    video_lang = str(info.get("language") or "").strip().lower()
+
+    selected: list[str] = []
+
+    # 1. Prefer creator-uploaded native manual subtitles (English or Hindi)
+    for lang in PREFERRED_SUB_LANGS:
+        if lang in manual_subs and lang not in selected:
+            selected.append(lang)
+    for lang in manual_subs:
+        low = lang.lower()
+        if (low.startswith("en") or low.startswith("hi")) and lang not in selected:
+            selected.append(lang)
+
+    # 2. Only include native auto-captions (skip auto-translated tracks containing tlang= in URL)
+    for lang, formats in auto_subs.items():
+        if not isinstance(formats, list):
+            continue
+        is_translated = any("tlang=" in str(fmt.get("url") or "") for fmt in formats if isinstance(fmt, dict))
+        if is_translated:
+            continue
+        low = lang.lower()
+        if (
+            low.endswith("-orig")
+            or (video_lang and low.startswith(video_lang))
+            or low in {"en", "en-us", "en-gb", "hi", "hi-in"}
+        ):
+            if lang not in selected:
+                selected.append(lang)
+
+    return selected
+
+
+def _transcribe_with_faster_whisper(
+    source_video: Path,
+    work_dir: Path,
+) -> list[SubtitleCue]:
+    """Extract audio and transcribe locally with faster-whisper as fallback when captions fail."""
+    audio_wav = work_dir / "whisper_audio.wav"
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(source_video.resolve()),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        str(audio_wav.resolve()),
+    ]
+    try:
+        run_command(cmd)
+    except Exception as exc:
+        raise RuntimeError(
+            "Subtitles failed to download (e.g. HTTP 429) and audio extraction for Whisper fallback failed. "
+            f"Details: {exc}"
+        ) from exc
+
+    if not audio_wav.exists() or audio_wav.stat().st_size < 1024:
+        raise RuntimeError("No audio stream found in downloaded video for Whisper transcription.")
+
+    model = _get_whisper_model()
+    segments, _info = model.transcribe(str(audio_wav), beam_size=5)
+
+    cues: list[SubtitleCue] = []
+    for seg in segments:
+        text = re.sub(r"\s+", " ", (seg.text or "")).strip()
+        start = float(seg.start)
+        end = float(seg.end)
+        if text and end > start:
+            cues.append(SubtitleCue(start=start, end=end, text=text))
+
+    if not cues:
+        raise RuntimeError("faster-whisper completed but produced no speech segments.")
+
+    return cues
+
+
 def fetch_youtube_info(url: str, cookies_txt: str | None = None) -> dict[str, Any]:
     """Fetch YouTube video metadata and available English/Hindi subtitle languages without downloading."""
     work_dir = TEMP_DIR / f"info_{uuid.uuid4().hex[:10]}"
@@ -202,6 +305,7 @@ def fetch_youtube_info(url: str, cookies_txt: str | None = None) -> dict[str, An
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
+            "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
         }
         if cookies_path:
             ydl_opts["cookiefile"] = str(cookies_path)
@@ -232,49 +336,38 @@ def _download_video_and_subtitles(
     url: str,
     work_dir: Path,
     cookies_path: Path | None,
+    report: Callable[[int, str], None] | None = None,
 ) -> tuple[Path, list[SubtitleCue], dict[str, Any]]:
-    """Download up to 1080p MP4 and extract English/Hindi subtitles."""
+    """Download up to 1080p MP4 and extract native subtitles, falling back to faster-whisper on 429/missing."""
     sub_dir = work_dir / "subs"
     sub_dir.mkdir(parents=True, exist_ok=True)
 
-    # First fetch metadata + download subtitles
-    sub_opts: dict[str, Any] = {
+    # 1. Fetch metadata first (no subtitle downloads yet)
+    meta_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": ["en", "en-US", "en-GB", "en-orig", "hi", "hi-IN", "en.*", "hi.*"],
-        "subtitlesformat": "srt/vtt/best",
-        "outtmpl": str(sub_dir / "video.%(ext)s"),
+        "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
     }
     if cookies_path:
-        sub_opts["cookiefile"] = str(cookies_path)
+        meta_opts["cookiefile"] = str(cookies_path)
 
-    with yt_dlp.YoutubeDL(sub_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    with yt_dlp.YoutubeDL(meta_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
 
     if not info:
         raise RuntimeError("Failed to fetch YouTube video information.")
 
-    sub_file = _pick_best_subtitle_file(sub_dir)
-    if not sub_file:
-        raise RuntimeError(
-            "No English or Hindi subtitles (manual or auto-generated) were found for this video. "
-            "Please try a video with captions enabled."
-        )
-
-    cues = parse_subtitle_file(sub_file)
-    if not cues:
-        raise RuntimeError("Subtitle track was downloaded, but no valid caption cues could be parsed.")
-
-    # Download video up to 1080p MP4
+    # 2. Download video up to 1080p MP4 (never aborted by subtitle 429s)
+    if report:
+        report(12, "Downloading YouTube video (up to 1080p MP4)...")
     video_template = str(work_dir / "source.%(ext)s")
     dl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
         "format": (
             "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
             "bestvideo[height<=1080]+bestaudio/"
@@ -291,13 +384,54 @@ def _download_video_and_subtitles(
 
     mp4_candidates = sorted(work_dir.glob("source*.mp4"))
     if not mp4_candidates:
-        # Fallback if container ended up mkv/webm before merge
         other_candidates = [p for p in work_dir.glob("source.*") if p.is_file()]
         if not other_candidates:
             raise RuntimeError("yt-dlp finished without producing a video file.")
         source_video = other_candidates[0]
     else:
         source_video = mp4_candidates[0]
+
+    # 3. Best-effort native subtitle download (ignoreerrors=True so HTTP 429 never crashes)
+    cues: list[SubtitleCue] = []
+    native_langs = _select_native_subtitle_langs(info)
+    if native_langs:
+        if report:
+            report(22, "Fetching native YouTube subtitles...")
+        sub_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "ignoreerrors": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": native_langs,
+            "subtitlesformat": "srt/vtt/best",
+            "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
+            "outtmpl": str(sub_dir / "video.%(ext)s"),
+        }
+        if cookies_path:
+            sub_opts["cookiefile"] = str(cookies_path)
+
+        try:
+            with yt_dlp.YoutubeDL(sub_opts) as ydl:
+                ydl.download([url])
+        except Exception as exc:
+            logger.warning("Subtitle download failed (%s); will fall back to faster-whisper.", exc)
+
+        sub_file = _pick_best_subtitle_file(sub_dir)
+        if sub_file:
+            try:
+                cues = parse_subtitle_file(sub_file)
+            except Exception as exc:
+                logger.warning("Failed to parse subtitle file %s (%s); will fall back to faster-whisper.", sub_file.name, exc)
+
+    # 4. Automatic local transcription fallback via faster-whisper if subtitles failed or unavailable
+    if not cues:
+        if report:
+            report(25, "Subtitles unavailable/rate-limited (429); transcribing audio with faster-whisper...")
+        logger.info("Falling back to faster-whisper transcription for %s", url)
+        cues = _transcribe_with_faster_whisper(source_video, work_dir)
 
     return source_video, cues, info
 
@@ -509,9 +643,14 @@ def generate_viral_clips(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        report(5, "Downloading video metadata and subtitles via yt-dlp...")
+        report(5, "Fetching YouTube video metadata...")
         cookies_path = _write_cookies_file(cookies_txt, work_dir)
-        source_video, cues, info = _download_video_and_subtitles(url, work_dir, cookies_path)
+        source_video, cues, info = _download_video_and_subtitles(
+            url,
+            work_dir,
+            cookies_path,
+            report=report,
+        )
 
         video_title = info.get("title") or "YouTube Video"
         video_duration = float(info.get("duration") or 0)
