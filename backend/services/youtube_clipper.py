@@ -25,10 +25,13 @@ from .media_utils import (
     build_subtitle_force_style,
     create_genai_client,
     expand_cue_into_chunks,
+    generate_content_with_fallback,
     get_media_duration,
     parse_gemini_json,
     run_command,
     write_srt_file,
+    ytdlp_download_with_fallback,
+    ytdlp_extract_info_with_fallback,
 )
 
 logger = logging.getLogger(__name__)
@@ -305,16 +308,13 @@ def fetch_youtube_info(url: str, cookies_txt: str | None = None) -> dict[str, An
             "no_warnings": True,
             "noplaylist": True,
             "skip_download": True,
-            "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
         }
-        if cookies_path:
-            ydl_opts["cookiefile"] = str(cookies_path)
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-
-        if not info:
-            raise RuntimeError("yt-dlp returned empty metadata for URL.")
+        info = ytdlp_extract_info_with_fallback(
+            url=url,
+            base_opts=ydl_opts,
+            cookies_path=cookies_path,
+            download=False,
+        )
 
         manual_subs = list((info.get("subtitles") or {}).keys())
         auto_subs = list((info.get("automatic_captions") or {}).keys())
@@ -348,16 +348,13 @@ def _download_video_and_subtitles(
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
     }
-    if cookies_path:
-        meta_opts["cookiefile"] = str(cookies_path)
-
-    with yt_dlp.YoutubeDL(meta_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    if not info:
-        raise RuntimeError("Failed to fetch YouTube video information.")
+    info = ytdlp_extract_info_with_fallback(
+        url=url,
+        base_opts=meta_opts,
+        cookies_path=cookies_path,
+        download=False,
+    )
 
     # 2. Download video up to 1080p MP4 (never aborted by subtitle 429s)
     if report:
@@ -367,20 +364,14 @@ def _download_video_and_subtitles(
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": YOUTUBE_EXTRACTOR_ARGS,
-        "format": (
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/"
-            "best[height<=1080][ext=mp4]/best[height<=1080]"
-        ),
         "merge_output_format": "mp4",
         "outtmpl": video_template,
     }
-    if cookies_path:
-        dl_opts["cookiefile"] = str(cookies_path)
-
-    with yt_dlp.YoutubeDL(dl_opts) as ydl:
-        ydl.download([url])
+    ytdlp_download_with_fallback(
+        target=url,
+        base_opts=dl_opts,
+        cookies_path=cookies_path,
+    )
 
     mp4_candidates = sorted(work_dir.glob("source*.mp4"))
     if not mp4_candidates:
@@ -454,7 +445,7 @@ def _select_viral_clips_with_gemini(
     num_clips: int,
     clip_duration: int,
 ) -> list[ViralClipIdea]:
-    """Ask gemini-2.5-flash to pick the top N viral clips matching clip_duration."""
+    """Ask Gemini (with automatic 404 fallback) to pick the top N viral clips matching clip_duration."""
     client = create_genai_client(api_key)
     transcript = _format_transcript_for_gemini(cues)
 
@@ -474,8 +465,8 @@ def _select_viral_clips_with_gemini(
         f"TRANSCRIPT:\n{transcript}"
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
+    response, _used_model = generate_content_with_fallback(
+        client=client,
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",

@@ -119,7 +119,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="AI Video Studio API",
-    description="100% free, zero-watermark AI Video Studio powered by Gemini 2.5 Flash, yt-dlp, Edge-TTS, Pollinations, and FFmpeg.",
+    description="100% free, zero-watermark AI Video Studio powered by Gemini 3.5 Flash Lite, yt-dlp, Edge-TTS, Pollinations, and FFmpeg.",
     version="1.0.0",
     lifespan=lifespan,
 )

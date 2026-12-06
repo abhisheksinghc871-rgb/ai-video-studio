@@ -28,11 +28,13 @@ from .media_utils import (
     build_subtitle_force_style,
     create_genai_client,
     expand_cue_into_chunks,
+    generate_content_with_fallback,
     get_media_duration,
     get_target_dimensions,
     parse_gemini_json,
     run_command,
     write_srt_file,
+    ytdlp_download_with_fallback,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,8 +127,8 @@ def _generate_script_with_gemini(
         f"USER TOPIC / PROMPT:\n{prompt.strip()}"
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
+    response, _used_model = generate_content_with_fallback(
+        client=client,
         contents=system_prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -267,17 +269,12 @@ def _download_stock_video_clip(
         "no_warnings": True,
         "noplaylist": True,
         "match_filter": yt_dlp.utils.match_filter_func("duration < 60 & !is_live"),
-        "format": (
-            "bestvideo[height<=1080][ext=mp4]/"
-            "best[height<=1080][ext=mp4]/"
-            "bestvideo[height<=1080]/best[height<=1080]"
-        ),
+        "merge_output_format": "mp4",
         "outtmpl": out_template,
     }
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([search_term])
+        ytdlp_download_with_fallback(target=search_term, base_opts=ydl_opts)
     except Exception as exc:
         logger.warning("yt-dlp stock search failed for scene %d (%r): %s", scene_index, visual_query, exc)
         return None
